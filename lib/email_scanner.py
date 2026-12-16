@@ -118,6 +118,32 @@ def _is_protected_sender(sender: str, rules: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _github_reasons(email: Any) -> List[str]:
+    """Why GitHub sent the mail. One X-GitHub-Reason header can carry several
+    reasons joined by ";" ("author; state_change", seen from 2026-12)."""
+    header = getattr(email, "gh_reason", None) or ""
+    return [r.strip().lower() for r in header.split(";") if r.strip()]
+
+
+def _is_to_do(reason: str, events: Dict[str, Any]) -> bool:
+    return str((events.get(reason) or {}).get("action") or "").upper() == "ACTIONABLE"
+
+
+def _asks_the_owner(reasons: List[str], events: Dict[str, Any]) -> bool:
+    """A to-do addressed to a person; a security notice goes to every member."""
+    return any(_is_to_do(r, events) and not r.startswith("security_") for r in reasons)
+
+
+def _deciding_reason(reasons: List[str], events: Dict[str, Any]) -> str:
+    """The one reason that decides: the most urgent to-do; else one the rules
+    do not know, so the mail is kept for review; else the first."""
+    rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+    to_do = [r for r in reasons if _is_to_do(r, events)]
+    if to_do:
+        return min(to_do, key=lambda r: rank.get(str(events[r].get("priority") or "MEDIUM").upper(), 1))
+    return next((r for r in reasons if r not in events), reasons[0] if reasons else "")
+
+
 def classify_email(email: Any, rules: Dict[str, Any]) -> Dict[str, Any]:
     """
     Classify a single email, then apply the protected-sender guard.
@@ -150,6 +176,7 @@ def _classify_by_rules(email: Any, rules: Dict[str, Any]) -> Dict[str, Any]:
     Priority order (highest → lowest):
       1. CI noise (GitHub Actions failures/cancels, npm publishes)
       2. Ignore/spam senders
+      2b. Archive list (senders.archive)
       3. GitHub notifications (general)
       4. Calendar notifications
       5. LinkedIn / explicit newsletter spam
@@ -225,6 +252,29 @@ def _classify_by_rules(email: Any, rules: Dict[str, Any]) -> Dict[str, Any]:
                            f"Ignored sender: {pattern}", [], "ignore_sender")
 
     # ------------------------------------------------------------------
+    # 2b. Archive list: a sender, optionally narrowed by `match`. On GitHub
+    # mail `match` names the organisation the mail is about ("[org/repo] …"),
+    # never a word elsewhere in the title. A review request, mention or
+    # assignment is still the owner's to-do (MEM-34) and goes on to rule 3.
+    # ------------------------------------------------------------------
+    for entry in (rules.get("senders", {}).get("archive") or []):
+        pattern = entry.get("pattern", "") if isinstance(entry, dict) else entry
+        match = str(entry.get("match") or "").lower() if isinstance(entry, dict) else ""
+        if not pattern or not (_pattern_matches(pattern, sender) or _pattern_matches(pattern, sender_name)):
+            continue
+        if sender in github_senders:
+            org = re.match(r"(?:re:\s*)?\[([^\]/]+)", subject)
+            if match and (not org or org.group(1).strip() != match):
+                continue
+            if _asks_the_owner(_github_reasons(email), (rules.get("github") or {}).get("events") or {}):
+                continue
+        elif match and match not in subject:
+            continue
+        reason = entry.get("reason") if isinstance(entry, dict) else None
+        return _result("auto_archive", "auto_archive", "LOW",
+                       reason or f"Archived sender: {pattern}", [], "archive_sender")
+
+    # ------------------------------------------------------------------
     # 3. GitHub notifications (non-CI)
     #
     # GitHub subject lines mirror the issue/PR title — they do NOT contain
@@ -263,9 +313,9 @@ def _classify_by_rules(email: Any, rules: Dict[str, Any]) -> Dict[str, Any]:
             return _result("github", "review", "LOW", reason, ["github"], "github_other_recipient")
 
         # Header-based event routing (the real fix)
-        gh_reason = (getattr(email, "gh_reason", None) or "").lower()
         events = gh_config.get("events") or {}
-        if gh_reason and gh_reason in events:
+        gh_reason = _deciding_reason(_github_reasons(email), events)
+        if gh_reason in events:
             cfg = events[gh_reason] or {}
             action = (cfg.get("action") or "").upper()
             archive = bool(cfg.get("archive", False))

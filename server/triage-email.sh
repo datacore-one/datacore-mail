@@ -18,11 +18,17 @@ STATE_DIR="$DATA_DIR/.datacore/state/mail"
 AUDIT_LOG="$STATE_DIR/audit.jsonl"
 LOG_PREFIX="[email-triage]"
 
-# The host's own settings (MAIL_TRIAGE_ACCOUNTS among them): fleet .env, then local.env.
-for _env in "${DATACORE_ROOT:-$HOME/Data}/.datacore/env/.env" "${DATACORE_ROOT:-$HOME/Data}/.datacore/env/local.env"; do
-    # shellcheck disable=SC1090
-    [ -r "$_env" ] && { set -a; . "$_env"; set +a; }
-done
+# Credentials come from the broker (creds get), never by sourcing .env files or
+# reading /etc/datacored.env directly (OPS-6).
+_cred() {
+    local bin
+    bin="$(command -v creds || true)"
+    if [ -z "$bin" ] && [ -x "${DATACORE_ROOT:-$DATA_DIR}/.datacore/bin/creds" ]; then
+        bin="${DATACORE_ROOT:-$DATA_DIR}/.datacore/bin/creds"
+    fi
+    [ -n "$bin" ] || return 1
+    "$bin" get "$1" --consumer box-email-triage 2>/dev/null
+}
 
 mkdir -p "$STATE_DIR"
 
@@ -45,19 +51,15 @@ if [ -f "$COS_LIB/cos_llm.sh" ]; then
     source "$COS_LIB/cos_llm.sh"
     cos_route_apply mail-processing || true
 
-    # A cloud route needs its key, and nothing in this path had ever loaded one:
-    # OPENROUTER_API_KEY lives in /etc/datacored.env, which neither this script
-    # nor cos_llm.sh sources — so a cloud-routed run would have fallen straight
-    # back to local with no indication why. Lift out the single variable rather
-    # than sourcing that file wholesale; it holds the fleet's other credentials
-    # and this process has no business inheriting them.
-    if [ "${COS_ROUTE_PROVIDER:-}" = "openrouter" ] && [ -z "${OPENROUTER_API_KEY:-}" ]; then
-        if [ -r /etc/datacored.env ]; then
-            OPENROUTER_API_KEY=$(sed -n 's/^OPENROUTER_API_KEY=//p' /etc/datacored.env | head -1)
-            export OPENROUTER_API_KEY
+    # A cloud route needs its key from the credential broker (OPS-6).
+    if [ "${COS_ROUTE_PROVIDER:-}" = "openrouter" ]; then
+        _or_key="$(_cred OPENROUTER_API_KEY || true)"
+        if [ -n "$_or_key" ]; then
+            export OPENROUTER_API_KEY="$_or_key"
+        else
+            echo "$LOG_PREFIX WARNING: route is openrouter but broker returned no OPENROUTER_API_KEY — classifier will fall back to local" >&2
         fi
-        [ -z "${OPENROUTER_API_KEY:-}" ] && \
-            echo "$LOG_PREFIX WARNING: route is openrouter but no OPENROUTER_API_KEY — classifier will fall back to local" >&2
+        unset _or_key
     fi
 
     if [ "${COS_ROUTE_DRYRUN:-0}" = "1" ]; then
@@ -73,16 +75,16 @@ TOTAL_PROCESSED=0
 TOTAL_ERRORS=0
 ACCOUNT_RESULTS=()
 
-# The accounts are the installation's own: MAIL_TRIAGE_ACCOUNTS, space-separated, from
-# the host's environment (never this public file). Publishing replaced the real ones
-# here with placeholders, and the box then "scanned" two fake inboxes and reported them
-# clean for two nights (2026-09-24/25). No setting is a loud failure, never a clean run.
-if [ -z "${MAIL_TRIAGE_ACCOUNTS:-}" ]; then
-    echo "$LOG_PREFIX ERROR: MAIL_TRIAGE_ACCOUNTS is not set -- no inbox was scanned" >&2
+# The accounts are the installation's own: MAIL_TRIAGE_ACCOUNTS, space-separated,
+# fetched from the credential broker (never hardcoded or sourced from .env). No setting
+# is a loud failure, never a clean run.
+_triage_accounts="$(_cred MAIL_TRIAGE_ACCOUNTS || true)"
+if [ -z "$_triage_accounts" ]; then
+    echo "$LOG_PREFIX ERROR: MAIL_TRIAGE_ACCOUNTS is not available from creds broker -- no inbox was scanned" >&2
     exit 2
 fi
 # shellcheck disable=SC2086  # word-splitting the list is the point
-for ACCOUNT in $MAIL_TRIAGE_ACCOUNTS; do
+for ACCOUNT in $_triage_accounts; do
     SAFE_NAME="$(echo "$ACCOUNT" | tr '@' '_' | tr '.' '_')"
     CACHE_FILE="$STATE_DIR/scan_cache_${SAFE_NAME}.json"
     SCAN_LOG="$STATE_DIR/scan_${SAFE_NAME}_${RUN_ID}.log"

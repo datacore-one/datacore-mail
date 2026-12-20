@@ -100,6 +100,8 @@ class _Recorder:
 
 
 def test_calendar_helpers_never_notify_the_organiser():
+    sys.path.insert(0, str(MODULE / "lib" / "sync"))
+    sys.path.insert(0, str(MODULE / "lib" / "sync" / "adapters"))
     sys.path.insert(0, str(ROOT_LIB / "sync"))
     sys.path.insert(0, str(ROOT_LIB / "sync" / "adapters"))
     import calendar_admin as ca
